@@ -1,159 +1,71 @@
 const express = require('express');
-const Order = require('../models/Order');
+const Port = require('../models/Port');
+const Ship = require('../models/Ship');
+const BerthRecord = require('../models/BerthRecord');
 const { sendToUserService, getReceivedMessages } = require('../services/rabbitmq');
 
 const router = express.Router();
 
-// Отримати список замовлень
-router.get('/orders', async (req, res) => {
-  try {
-    const filter = {};
-    if (req.query.status) {
-      filter.status = req.query.status;
-    }
-    const orders = await Order.find(filter).sort({ createdAt: -1 });
-    res.status(200).json({ count: orders.length, orders });
-  } catch (error) {
-    res.status(500).json({ message: 'Помилка отримання замовлень', error: error.message });
+const requireAdmin = (req, res, next) => {
+  if (req.headers['x-user-role'] !== 'admin') {
+    return res.status(403).json({ message: 'Дія дозволена лише оператору з правами адміністратора' });
   }
+  next();
+};
+
+// Додавання/зміна інформації про порти (тільки admin)
+router.post('/ports', requireAdmin, async (req, res) => {
+  const port = await Port.create(req.body);
+  await sendToUserService({ event: 'PORT_ADDED', portId: port._id, name: port.name });
+  res.status(201).json({ port });
 });
 
-// Отримати замовлення за ID
-router.get('/orders/:id', async (req, res) => {
-  try {
-    const order = await Order.findById(req.params.id);
-    if (!order) {
-      return res.status(404).json({ message: 'Замовлення не знайдено' });
-    }
-    res.status(200).json({ order });
-  } catch (error) {
-    res.status(400).json({ message: 'Некоректний ID замовлення', error: error.message });
-  }
+router.put('/ports/:id', requireAdmin, async (req, res) => {
+  const port = await Port.findByIdAndUpdate(req.params.id, req.body, { new: true });
+  if (!port) return res.status(404).json({ message: 'Порт не знайдено' });
+  res.status(200).json({ port });
 });
 
-// Створити замовлення + надіслати подію для User Service у RabbitMQ
-router.post('/orders', async (req, res) => {
-  try {
-    const { title, description, quantity, price, customerUsername, customerId } = req.body;
-
-    if (!title || !customerUsername) {
-      return res.status(400).json({ message: 'Поля title та customerUsername є обовʼязковими' });
-    }
-
-    const order = await Order.create({
-      title,
-      description,
-      quantity,
-      price,
-      customerUsername,
-      customerId,
-    });
-
-    await sendToUserService({
-      event: 'ORDER_CREATED',
-      orderId: order._id,
-      title: order.title,
-      customerUsername: order.customerUsername,
-      status: order.status,
-    });
-
-    res.status(201).json({
-      message: 'Замовлення створено та сповіщення надіслано до RabbitMQ',
-      order,
-    });
-  } catch (error) {
-    res.status(500).json({ message: 'Помилка створення замовлення', error: error.message });
-  }
+router.get('/ports', async (req, res) => {
+  res.status(200).json({ ports: await Port.find() });
 });
 
-// Оновити статус замовлення + надіслати подію для User Service
-router.patch('/orders/:id/status', async (req, res) => {
-  try {
-    const { status } = req.body;
-    const allowedStatuses = ['pending', 'approved', 'in_progress', 'completed', 'cancelled'];
-
-    if (!allowedStatuses.includes(status)) {
-      return res.status(400).json({
-        message: `Недопустимий статус. Дозволені: ${allowedStatuses.join(', ')}`,
-      });
-    }
-
-    const order = await Order.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true, runValidators: true }
-    );
-
-    if (!order) {
-      return res.status(404).json({ message: 'Замовлення не знайдено' });
-    }
-
-    await sendToUserService({
-      event: 'ORDER_STATUS_UPDATED',
-      orderId: order._id,
-      title: order.title,
-      customerUsername: order.customerUsername,
-      newStatus: order.status,
-    });
-
-    res.status(200).json({
-      message: 'Статус замовлення оновлено та надіслано в RabbitMQ',
-      order,
-    });
-  } catch (error) {
-    res.status(500).json({ message: 'Помилка оновлення статусу', error: error.message });
-  }
+// Додавання/зміна інформації про кораблі (тільки admin)
+router.post('/ships', requireAdmin, async (req, res) => {
+  const ship = await Ship.create(req.body);
+  await sendToUserService({ event: 'SHIP_ADDED', shipId: ship._id, name: ship.name });
+  res.status(201).json({ ship });
 });
 
-// Видалити замовлення
-router.delete('/orders/:id', async (req, res) => {
-  try {
-    const order = await Order.findByIdAndDelete(req.params.id);
-    if (!order) {
-      return res.status(404).json({ message: 'Замовлення не знайдено' });
-    }
-
-    await sendToUserService({
-      event: 'ORDER_DELETED',
-      orderId: order._id,
-      customerUsername: order.customerUsername,
-    });
-
-    res.status(200).json({ message: 'Замовлення видалено', deletedId: order._id });
-  } catch (error) {
-    res.status(500).json({ message: 'Помилка видалення замовлення', error: error.message });
-  }
+router.put('/ships/:id', requireAdmin, async (req, res) => {
+  const ship = await Ship.findByIdAndUpdate(req.params.id, req.body, { new: true });
+  if (!ship) return res.status(404).json({ message: 'Корабель не знайдено' });
+  res.status(200).json({ ship });
 });
 
-// Надіслати довільне повідомлення до Користувацького мікросервісу
-router.post('/send-message', async (req, res) => {
-  try {
-    const { event, payload } = req.body;
-
-    if (!event) {
-      return res.status(400).json({ message: 'Поле event є обовʼязковим' });
-    }
-
-    const sent = await sendToUserService({
-      event,
-      payload: payload || {},
-    });
-
-    res.status(200).json({
-      message: 'Повідомлення успішно надіслано до RabbitMQ для User Service',
-      details: sent,
-    });
-  } catch (error) {
-    res.status(500).json({ message: 'Помилка відправки в RabbitMQ', error: error.message });
-  }
+router.get('/ships', async (req, res) => {
+  res.status(200).json({ ships: await Ship.find() });
 });
 
-// Переглянути зчитані повідомлення від Користувацького мікросервісу
-router.get('/messages', (req, res) => {
-  res.status(200).json({
-    count: getReceivedMessages().length,
-    messages: getReceivedMessages(),
+// Додавання оператором інформації про кораблі на причалах порту (operator або admin)
+router.post('/berths', async (req, res) => {
+  const record = await BerthRecord.create(req.body);
+  await sendToUserService({
+    event: 'SHIP_ASSIGNED_TO_BERTH',
+    berthRecordId: record._id,
+    berthNumber: record.berthNumber,
+    operatorUsername: record.operatorUsername,
   });
+  res.status(201).json({ record });
+});
+
+router.get('/berths', async (req, res) => {
+  const records = await BerthRecord.find().populate('portId').populate('shipId');
+  res.status(200).json({ count: records.length, records });
+});
+
+router.get('/messages', (req, res) => {
+  res.status(200).json({ count: getReceivedMessages().length, messages: getReceivedMessages() });
 });
 
 module.exports = router;
